@@ -1,0 +1,90 @@
+name: Build MARINEGRAIN PRO 0.4.1-alpha Windows installer
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'source_bundle.zip'
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows-x64:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Verify and extract source package
+        shell: pwsh
+        run: |
+          if (-not (Test-Path 'source_bundle.zip')) { throw 'source_bundle.zip is missing from repository root.' }
+          $sourceRoot = Join-Path $env:RUNNER_TEMP 'marinegrain-source'
+          Expand-Archive -Path 'source_bundle.zip' -DestinationPath $sourceRoot -Force
+          $project = Join-Path $sourceRoot 'marinegrain_pro'
+          if (-not (Test-Path (Join-Path $project 'main.py'))) { throw 'main.py not found in source bundle.' }
+          "PROJECT_ROOT=$project" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Set up Python 3.12 x64
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+          cache: pip
+
+      - name: Install Inno Setup 6
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress --yes
+          $candidates = @("${env:ProgramFiles(x86)}\Inno Setup 6", "$env:ProgramFiles\Inno Setup 6")
+          $found = $false
+          foreach ($directory in $candidates) {
+            $compiler = Join-Path $directory 'ISCC.exe'
+            if (Test-Path $compiler) {
+              $directory | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              $found = $true
+              break
+            }
+          }
+          if (-not $found) { throw 'Inno Setup 6 compiler was not found.' }
+
+      - name: Install dependencies and run unit tests
+        shell: pwsh
+        run: |
+          Set-Location $env:PROJECT_ROOT
+          python -m pip install --upgrade pip wheel
+          python -m pip install -r requirements-dev.txt
+          python -m pytest -q
+
+      - name: Build application and installer
+        shell: pwsh
+        run: |
+          Set-Location $env:PROJECT_ROOT
+          .\scripts\build_windows.ps1 -SkipTests -BuildInstaller
+
+      - name: Verify installer
+        shell: pwsh
+        run: |
+          Set-Location $env:PROJECT_ROOT
+          $installer = Get-ChildItem 'installer_output\MarineGrainPro-Setup-*-x64.exe' -File | Select-Object -First 1
+          if (-not $installer) { throw 'Installer EXE was not generated.' }
+          if ($installer.Length -lt 10MB) { throw "Installer is unexpectedly small: $($installer.Length) bytes" }
+          Get-FileHash $installer.FullName -Algorithm SHA256 | Format-List
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MARINEGRAIN-PRO-0.4.1-alpha-Windows11-x64-Installer
+          path: ${{ env.PROJECT_ROOT }}/installer_output/MarineGrainPro-Setup-*-x64.exe
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload portable build
+        uses: actions/upload-artifact@v4
+        with:
+          name: MARINEGRAIN-PRO-0.4.1-alpha-Windows11-x64-Portable
+          path: ${{ env.PROJECT_ROOT }}/dist/MarineGrainPro/
+          if-no-files-found: error
+          retention-days: 30
